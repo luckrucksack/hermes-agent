@@ -192,7 +192,29 @@ def inactivity_notice(job_name: str, job_id: str) -> str:
     )
 
 
-def script_failed_notice(job_name: str, job_id: str, detail: str = "") -> str:
+# A script's own name for the step that failed, declared on stdout as ``STAGE: audio``.
+# Fixed vocabulary by construction -- lower-case letters and single spaces only, at most 24
+# characters -- so the marker can never carry a key, a token or a path out of the host.
+_STAGE_LINE = re.compile(r"^STAGE:[ \t]*([a-z][a-z ]{0,23})[ \t]*$", re.MULTILINE)
+
+
+def declared_stage(text: str) -> str:
+    """The failing stage a script named on its own stdout (``""`` when it named none)."""
+    match = _STAGE_LINE.search(text or "")
+    return match.group(1).strip() if match else ""
+
+
+def runner_fixed_head(text: str) -> str:
+    """The runner's own fixed words for a failure -- exit code, timeout, cancel -- or ``""``.
+
+    Everything after the head of ``Script exited with code 3`` is captured output, so only the
+    head is ever safe to repeat; it is the one part that says WHAT failed.
+    """
+    head = _RUNNER_HEAD.match((text or "").strip())
+    return head.group(1) if head else ""
+
+
+def script_failed_notice(job_name: str, job_id: str, detail: str = "", stage: str = "") -> str:
     """A job's script (or monitor source) failed for a reason other than a timeout before any
     model was invoked. A ``no_agent`` script may have run partway (it IS the job), so the copy
     never claims the job did not start.
@@ -203,12 +225,12 @@ def script_failed_notice(job_name: str, job_id: str, detail: str = "") -> str:
     executions ledger (field-reported 2026-09-27). Only a caller-vetted one-line diagnostic travels
     as *detail*; the operator reads the rest locally.
     """
-    detail = detail.strip()
-    if detail and detail[-1] not in ".!?":
-        detail += "."
+    cause = detail.strip().rstrip(".!?")
+    if cause and stage:
+        cause = f"{cause} ({stage} stage)"
     head = (
-        f"⚠️ Cron '{job_name}' failed: {detail} No model was invoked."
-        if detail
+        f"⚠️ Cron '{job_name}' failed: {cause}. No model was invoked."
+        if cause
         else f"⚠️ Cron '{job_name}' failed: its script or monitor source did not finish "
              f"successfully. No model was invoked."
     )
@@ -281,14 +303,22 @@ def script_failure_summary(text: str) -> str:
     return head.group(1) if head else "The script did not finish successfully."
 
 
-def source_failure_notice(job_name: str, job_id: str, text: str) -> Optional[str]:
-    """Notice for a script/monitor runner failure, or None when ``text`` is not one."""
+def source_failure_notice(
+    job_name: str, job_id: str, text: str, *, stage: str = "",
+) -> Optional[str]:
+    """Notice for a script/monitor runner failure, or None when ``text`` is not one.
+
+    *stage* is the failing step the script itself declared (see ``declared_stage``); it rides in
+    the notice so the reader learns WHICH step broke, not only that something did.
+    """
     lower = text.lower()
     if lower.startswith("script timed out"):
         return script_timeout_notice(job_name, job_id)
     if not lower.startswith(_SOURCE_FAILURE_PREFIXES):
         return None
-    return script_failed_notice(job_name, job_id, _vetted_detail(text))
+    # The runner's fixed head carries the exit code ("Script exited with code 3"); without it the
+    # notice would say only that the script "did not finish successfully" -- true, and useless.
+    return script_failed_notice(job_name, job_id, _vetted_detail(text) or runner_fixed_head(text), stage)
 
 
 def blocked_config_notice(job_name: str, reason: str) -> str:
