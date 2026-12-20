@@ -970,9 +970,24 @@ export function useComposerDraft({
     window.addEventListener('beforeunload', flushPendingDraftPersist)
     window.addEventListener('pagehide', flushPendingDraftPersist)
 
+    // iOS never fires pagehide or beforeunload when the user switches apps: it
+    // fires visibilitychange (hidden) and may later jettison the tab/webview
+    // outright. Without this flush, anything typed inside the debounce window
+    // before backgrounding is never written, and a chat the OS reclaims while
+    // the user is reading a page elsewhere comes back empty. Flush on the way
+    // out, so the draft is on disk before the app can be taken away.
+    const flushWhenHidden = () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingDraftPersist()
+      }
+    }
+
+    document.addEventListener('visibilitychange', flushWhenHidden)
+
     return () => {
       window.removeEventListener('beforeunload', flushPendingDraftPersist)
       window.removeEventListener('pagehide', flushPendingDraftPersist)
+      document.removeEventListener('visibilitychange', flushWhenHidden)
       flushPendingDraftPersist()
     }
   }, [syncDraftFromEditor])

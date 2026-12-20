@@ -274,7 +274,9 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
 
     # Script/monitor runner shapes precede provider classification: the job never reached a model,
     # and their captured output stays out of chat (#78503, #82460, #99988, #156227).
-    if (notice := source_failure_notice(job_name, job_id, text)) is not None:
+    from cron.scheduler_failure_copy import declared_stage
+
+    if (notice := source_failure_notice(job_name, job_id, text, stage=declared_stage(text))) is not None:
         return notice
 
     # Scheduler inactivity watchdog ("idle for {n}s (limit {m}s)"): the job's OWN tool call went
@@ -2145,7 +2147,25 @@ def _prepare_job_prompt(
             cancel_event=cancel_event,
         )
         _ran_ok, _script_output = prerun_script
-        if _ran_ok and not _parse_wake_gate(_script_output):
+        if not _ran_ok:
+            # The data step failed, so the model has no data. Asking it to "report this" is an
+            # invitation to invent: a 2026-12-12 briefing whose script exited 3 was answered with
+            # an unrelated sentence, no call went out, and the run was recorded ok. The run is
+            # broken; say so in the runner's own fixed words and never start the turn.
+            # The words it did write still leave: when only the audio step broke, the briefing
+            # itself is fine and he should be able to read what he would have heard.
+            _words = _script_words(_script_output)
+            if _words:
+                job["_script_text"] = _words
+            return _script_failure_result(job_name, job_id, _script_output), None
+        # The script's own words, when it declares them (``SCRIPT:`` ... ``END SCRIPT``): the
+        # text the user reads must be the text that was spoken, not a model's retelling of it.
+        # Carried on the job dict (transient ``_`` key, like ``_model_unreachable``) so the
+        # delivery phase can prefer it over the turn's reply.
+        _script_text = _script_words(_script_output)
+        if _script_text:
+            job["_script_text"] = _script_text
+        if not _parse_wake_gate(_script_output):
             logger.info("Job '%s' (ID: %s): wakeAgent=false, skipping agent run", job_name, job_id)
             note_cron_skipped(job)
             silent_doc = (
@@ -2185,6 +2205,29 @@ def _prepare_job_prompt(
         note_cron_skipped(job)
         return (True, "", SILENT_MARKER, None), None
     return None, prompt
+
+
+def _script_failure_result(job_name: str, job_id: str, script_output: str) -> _RunResult:
+    """Early result for a pre-run script that exited non-zero: failed run, no model turn.
+
+    The delivered text is the runner's fixed notice (``_summarize_cron_failure_for_delivery``
+    builds it from *error*), which names the exit code and the stage the script declared. The
+    captured output stays in the saved run document, on this host, where a traceback carrying a
+    credential belongs.
+    """
+    from cron.scheduler_failure_copy import script_failure_summary
+
+    now_iso = _hermes_now().strftime("%Y-%m-%d %H:%M:%S")
+    doc = (
+        f"# Cron Job: {job_name} (FAILED)\n\n"
+        f"**Job ID:** {job_id}\n"
+        f"**Run Time:** {now_iso}\n"
+        f"**Status:** the pre-run script failed; the agent was NOT run and nothing was invented\n\n"
+        f"**Failure:** {script_failure_summary(script_output)}\n\n"
+        f"Captured output (may contain credentials the script printed -- it stays on this host):\n\n"
+        f"```\n{script_output}\n```\n"
+    )
+    return False, doc, "", script_output
 
 
 _CRON_DELIVERY_VARS = (
@@ -2492,6 +2535,12 @@ def run_job(
             _run_doc_header(job, job_name, job_id, framed_prompt,
                             prompt_stamp=f"{_PROMPT_FRAME}{len(framed_prompt)}\n")
             + f"{_RESPONSE_FRAME}{len(logged_response)}\n{_RESPONSE_HEADING}{logged_response}{_RESPONSE_TERMINATOR}"
+            # Which words left the building: the script's own, or the turn's retelling. A run
+            # record that stays silent on this reads as "no difference", which is a claim nobody
+            # made -- and the difference is exactly what a hung-up call exposed.
+            + ("\n**Text delivered:** the script's own words, exactly as spoken\n"
+               if job.get("_script_text") else
+               "\n**Text delivered:** the turn's reply (the script declared no words of its own)\n")
         )
         logger.info("Job '%s' completed successfully", job_name)
         _audit.write(dict(result, response_silent=_is_cron_silence_response(final_response or "")), None)
@@ -2775,6 +2824,26 @@ def _record_fire_ownership_lost(
         record_discarded_result(job, execution_id)
 
 
+_SCRIPT_BLOCK = re.compile(r"^SCRIPT:[ \t]*\n(.*?)\nEND SCRIPT[ \t]*$", re.MULTILINE | re.DOTALL)
+# A script that speaks owns its words; anything longer is a runaway, not a briefing.
+_SCRIPT_WORDS_MAX = 4000
+
+
+def _script_words(output: str) -> str:
+    """The words a pre-run script declared it spoke: the ``SCRIPT:`` ... ``END SCRIPT`` block.
+
+    Empty when the script declares none. The point is sameness: the text the user reads in the
+    chat is the text that was read aloud, byte for byte, so nothing has to be re-summarised and
+    no model can retell it differently. A script that prints this block has already run its own
+    checks (a briefing's honesty gate, a judge) -- this text is the gated output, not raw data.
+    """
+    match = _SCRIPT_BLOCK.search(output or "")
+    if not match:
+        return ""
+    words = match.group(1).strip()
+    return words[:_SCRIPT_WORDS_MAX]
+
+
 def _compose_run_delivery(
     job: dict, *, success: bool, error, final_response: str, output_file,
     agent_declared: bool = False,
@@ -2782,8 +2851,13 @@ def _compose_run_delivery(
     """Text to deliver for a finished run. Returns ``(deliver_content, blocked_config,
     silent_alert, incident_acked, failure_incident_id)``; ``silent_alert``: an alert-once marker
     says the operator was already told, deliver nothing. ``agent_declared``: *error* is the
-    agent's own ``[CRON_FAILURE]`` evidence, delivered verbatim."""
+    agent's own ``[CRON_FAILURE]`` evidence, delivered verbatim.
+
+    On success the script's own words win over the turn's reply when it declared them: a voice
+    briefing must also arrive as text, and the text has to be what was said, not a summary of it
+    (2026-12-12: a call he hung up on left nothing to read)."""
     err = str(error) if error else ""
+    script_text = str(job.get("_script_text") or "")
     runtime_error = "" if agent_declared else err  # An agent may quote a previous preflight error.
     # Head only (``_blocked_config_result``): a marker later in the text is captured output quoting it.
     blocked_config_silent = runtime_error.startswith(BLOCKED_CONFIG_SILENT_MARKER)
@@ -2796,7 +2870,17 @@ def _compose_run_delivery(
         from cron.scheduler_failure_copy import blocked_config_notice
         deliver_content = blocked_config_notice(job.get("name") or job["id"], _pf_text)
     elif success:
-        deliver_content = final_response
+        if script_text:
+            deliver_content = script_text
+            if final_response.strip() and final_response.strip() != script_text.strip():
+                # Not fatal -- the text above is the truth either way -- but a courier that
+                # rewrote the words is worth knowing about before it rewrites something else.
+                logger.warning(
+                    "Job '%s': the turn's reply differed from the script's own words "
+                    "(%d vs %d chars); delivered the script's.",
+                    job["id"], len(final_response.strip()), len(script_text.strip()))
+        else:
+            deliver_content = final_response
         _resolve_incidents_for_recovered_job(job)
     else:
         # Record the job+error signature once; withhold the per-run ping while the operator
@@ -2821,6 +2905,20 @@ def _compose_run_delivery(
                 # The one alert on entering a provider-window hold says so (#89376).
                 + hold_notice(job, job.get("_quota_hold_seconds"))
             )
+    # A catch-up that reads like an on-time run is a lie of omission: the same words arrive at
+    # 11:00 as at 07:00 and nothing says which. Stamp the lateness on whatever leaves -- unless
+    # the script spoke it itself, which a briefing does ("This briefing is 4 hours late"), and
+    # then the note would only repeat the first line back at him.
+    from cron.delivery_lateness import late_delivery_note
+
+    late_note = "" if script_text and success else late_delivery_note(job)
+    if late_note and deliver_content.strip() and deliver_content.strip() != SILENT_MARKER:
+        deliver_content = f"{late_note}\n\n{deliver_content}"
+    # A failed run that still wrote its words sends them under the notice: an audio step that
+    # broke costs him the voice, never the briefing. Withheld notices (already-acked incidents)
+    # stay withheld -- that silence was the operator's own instruction.
+    if script_text and not success and deliver_content.strip() and deliver_content.strip() != SILENT_MARKER:
+        deliver_content = f"{deliver_content.rstrip()}\n\n{script_text}"
     return deliver_content, blocked_config, blocked_config_silent, incident_acked, failure_incident_id
 
 

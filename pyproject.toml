@@ -804,6 +804,10 @@ bots = ["desktop/launcher.sh", "desktop/wallpaper.png"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Each session deletes the temp dirs it created when it ends. The default keeps
+# the last three runs, and nothing ever cleans them: that is how a
+# pytest-of-<user> tree under $TMPDIR grows into gigabytes.
+tmp_path_retention_policy = "none"
 markers = [
   "integration: marks tests requiring external services (API keys, Modal, etc.)",
   "live: secrets-gated canaries against REAL LLM provider APIs (spends money; select with -m live)",

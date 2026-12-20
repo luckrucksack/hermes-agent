@@ -126,6 +126,22 @@ describe('useComposerDraft — the draft stash window starts at the keystroke', 
     expect(takeSessionDraft(SCOPE).text).toBe('hello closing')
   })
 
+  it('stashes the latest keystroke when the app is backgrounded (iOS fires no pagehide)', () => {
+    stashSessionDraft(SCOPE, 'hello', [])
+    const { getByTestId } = render(<Harness />)
+    const typed = editorText(getByTestId('editor'))
+
+    // Typed, and not even the rAF flush has run: only the DOM has the text.
+    typed.appendData(' backgrounded')
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    document.dispatchEvent(new Event('visibilitychange'))
+    visibility.mockRestore()
+
+    expect(takeSessionDraft(SCOPE).text).toBe('hello backgrounded')
+    // And on disk before the app can be reclaimed: the whole point of the flush.
+    expect(window.localStorage.getItem('hermes:composer-drafts:v4') ?? '').toContain('hello backgrounded')
+  })
+
   it('does not write a draft another window sent back when this untouched window closes', () => {
     stashSessionDraft(SCOPE, 'sent from the other window', [])
     render(<Harness />)
