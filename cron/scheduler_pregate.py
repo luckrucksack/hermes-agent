@@ -77,6 +77,17 @@ def run_pre_agent_gates(job: dict, job_id: str, job_name: str, extra_prompt: Opt
             job, script_path, workdir=s._resolve_job_workdir(job, job_id), cancel_event=cancel_event)
     if prerun_script is not None and script_path:
         ran_ok, output = prerun_script
+        if not ran_ok:
+            # The data step failed, so the model has no data. Asking it to "report this" is an
+            # invitation to invent: a 2026-12-12 briefing whose script exited 3 was answered with
+            # an unrelated sentence, no call went out, and the run was recorded ok. The run is
+            # broken; say so in the runner's own fixed words and never start the turn.
+            # The words it did write still leave: when only the audio step broke, the briefing
+            # itself is fine and he should be able to read what he would have heard.
+            words = s._script_words(output)
+            if words:
+                job["_script_text"] = words
+            return s._script_failure_result(job_name, job_id, output), None, None
         if ran_ok and (not output or not s._parse_wake_gate(output)) and staged:
             # A definitive script suppression: nothing will be admitted, so the firer itself commits
             # the monitor change it observed (under its claim and baseline), as main stores it.

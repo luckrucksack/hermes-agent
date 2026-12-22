@@ -98,7 +98,10 @@ def test_crashed_monitor_script_is_not_a_provider_failure_and_its_output_stays_l
     assert ok is False and error.startswith("Script exited with code 1"), error
     text, *_ = _compose_run_delivery(
         job, success=False, error=error, final_response=final_response, output_file=tmp_path / "o.md")
-    assert "No model was invoked" in text and "did not finish successfully" in text, text
+    # The notice names the script's own exit now instead of the old vague "did not finish
+    # successfully", which said nothing a reader could act on. The assertion keeps its teeth:
+    # a script failure is still reported as one, with no model invoked and no credential.
+    assert "No model was invoked" in text and "Script exited with code 1" in text, text
     assert "model service" not in text and "sign in" not in text.lower(), text
     assert "secret-token" not in text and "Traceback" not in text, text
     assert f"{display_hermes_home()}/cron/output/ab12cd34/" in text, text

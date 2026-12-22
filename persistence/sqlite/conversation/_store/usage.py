@@ -243,8 +243,26 @@ def record_auxiliary_usage(
 ) -> None:
     """Record an auxiliary LLM call's usage (vision, compression, title generation, ...)
     as a per-(model, provider, task) delta in ``session_model_usage`` WITHOUT touching
-    the ``sessions`` summary row (the gateway overwrites those counters with absolute
-    main-loop totals). ``api_call_count`` may aggregate N calls. Best-effort.
+    the ``sessions`` summary row. ``api_call_count`` may aggregate N calls. Best-effort.
+
+    That omission is deliberate and load-bearing: the ``sessions`` row keeps one
+    (model, provider) pair, so folding an aux call on a different model into it would
+    attribute that spend to the session's main model and destroy the per-model breakdown.
+    The price is that a session's true total is the counters PLUS the aux rows, and every
+    reader that reports a total must add them itself. The readers that do:
+    ``oneshot.py`` (``total_including_auxiliary``), ``agent/insights.py`` (overview totals),
+    ``web_server_profiles._merge_aux_into_by_model`` and
+    ``web_routers/analytics._merge_aux_into_rows``. ``usage_totals`` did not, and the
+    sidebar understated by the aux amount until it was fixed. A new total-reporting reader
+    has to join ``session_model_usage`` on ``task != ''`` too, or it inherits that bug.
+
+    Do NOT read cost off this table with the store's usual billed-over-estimate idiom.
+    ``session_model_usage.actual_cost_usd`` is declared ``REAL NOT NULL DEFAULT 0`` while
+    ``sessions.actual_cost_usd`` is nullable, so ``COALESCE(actual_cost_usd,
+    estimated_cost_usd, 0)`` returns 0.0 on every ledger row and the estimate behind it is
+    invisible: measured fleet-wide, 1,756 rows holding $110.29 of estimated spend all read
+    $0.00. Use ``estimated_cost_usd`` directly (or sum the two columns separately, as
+    ``call_usage_by_route`` does) until the column is made nullable by a migration.
 
     See #23270.
     Background-review forks record an aggregate of N fork API calls in one write with
@@ -303,17 +321,56 @@ def auxiliary_usage_by_task(holder: StoreHolder, session_id: str) -> dict[str, d
 
 def usage_totals(holder: StoreHolder, *, min_message_count: int = 1, include_archived: bool = False) -> dict[str, float]:
     """Tokens and spend across the whole store (one scan), so the sidebar total does not
-    shrink with paging. Spend prefers the billed figure over the estimate."""
-    where = ["parent_session_id IS NULL", "message_count >= ?"]
+    shrink with paging. Spend prefers the billed figure over the estimate.
+
+    The ``sessions`` counters hold the main loop's usage only, by design: ``record_auxiliary_usage``
+    deliberately keeps aux calls out of them so a mid-session model switch keeps its per-model
+    attribution. Every reader that reports a session's total therefore has to add the aux rows
+    itself, and this one did not, so the sidebar understated any session that compressed, titled
+    or reviewed anything. Measured on 20261205_224539_a62def: $7.7777 from the counters against
+    $10.8727 summed from its own usage rows, the $3.0948 difference being exactly its compression
+    ($3.0904), title ($0.0039) and vision ($0.0005) calls. ``oneshot.py`` names the same
+    reconciliation ``total_including_auxiliary``.
+
+    The two tables disagree about what ``actual_cost_usd`` means and this function reads both.
+    ``sessions.actual_cost_usd`` is nullable, so a plain COALESCE says "the billed figure if we
+    have one, otherwise the estimate". ``session_model_usage.actual_cost_usd`` is declared
+    ``REAL NOT NULL DEFAULT 0``, so the identical COALESCE reads 0.0 for a row that never had a
+    billed figure and hides the estimate behind it: fleet-wide, 1,756 rows holding $110.2892 of
+    ``estimated_cost_usd`` summed to $0.00 that way. NULLIF puts the missing distinction back on
+    the ledger side only. It is an interim reader-side repair and should go back to a plain
+    COALESCE once the column is made nullable, because NULLIF cannot tell a row with no billed
+    figure from a genuinely free call that really did cost $0.00; the two coincide today only
+    because the free leg's estimate is also zero. Plan:
+    ``~/.hermes/patches/0006-nullable-actual-cost.MIGRATION-PLAN.md``.
+    """
+    def _where(alias: str = "") -> str:
+        prefix = f"{alias}." if alias else ""
+        clauses = [f"{prefix}parent_session_id IS NULL", f"{prefix}message_count >= ?"]
+        if not include_archived:
+            clauses.append(f"COALESCE({prefix}archived, 0) = 0")
+        return " AND ".join(clauses)
+
+    session_cost = "COALESCE(actual_cost_usd, estimated_cost_usd, 0)"
+    ledger_cost = "COALESCE(NULLIF(u.actual_cost_usd, 0), u.estimated_cost_usd, 0)"
     params: list[Any] = [min_message_count]
-    if not include_archived:
-        where.append("COALESCE(archived, 0) = 0")
     row = holder._read_one(f"""
             SELECT COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)), 0),
-                   COALESCE(SUM(COALESCE(actual_cost_usd, estimated_cost_usd, 0)), 0)
+                   COALESCE(SUM({session_cost}), 0)
               FROM sessions
-             WHERE {' AND '.join(where)}
+             WHERE {_where()}
+            """, params)
+    aux = holder._read_one(f"""
+            SELECT COALESCE(SUM(COALESCE(u.input_tokens, 0) + COALESCE(u.output_tokens, 0)), 0),
+                   COALESCE(SUM({ledger_cost}), 0)
+              FROM session_model_usage u
+              JOIN sessions s ON s.id = u.session_id
+             WHERE u.task != '' AND {_where('s')}
             """, params)
     if row is None:
         return {"tokens": 0, "cost_usd": 0.0}
-    return {"tokens": int(row[0] or 0), "cost_usd": float(row[1] or 0.0)}
+    aux_tokens, aux_cost = (aux or (0, 0.0))[0], (aux or (0, 0.0))[1]
+    return {
+        "tokens": int((row[0] or 0) + (aux_tokens or 0)),
+        "cost_usd": float((row[1] or 0.0) + (aux_cost or 0.0)),
+    }

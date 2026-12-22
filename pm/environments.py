@@ -15,7 +15,12 @@ import re
 import shlex
 from pathlib import Path
 
-from hermes_constants import get_default_hermes_root, project_venv_dir
+from hermes_constants import (
+    _account_home,
+    _platform_default_hermes_home,
+    get_default_hermes_root,
+    project_venv_dir,
+)
 
 
 def install_key(project_root: Path) -> str:
@@ -198,6 +203,31 @@ def record_activation_inputs(stamps: Path, mtimes: dict[str, int], project_root:
         os.utime(stamp, ns=(mtime, mtime))
 
 
+def _hermes_home_as_text() -> str:
+    """The Hermes home of this machine's account, as normalised text.
+
+    Built from the account's home in the password database rather than from
+    ``account_default_hermes_home`` or ``get_default_hermes_root``: those honour ``HERMES_HOME``
+    when ``Path.home()`` already matches the account, and a test harness sets ``HERMES_HOME``
+    to its own temporary home. Asked of that value this check would see the temporary home,
+    decide the real one was unremarkable, and ask about it after all, which is the failure it
+    exists to prevent. An empty environment drops the data-directory suffix for the same
+    reason: the question is which home the guard protects, and the guard protects the
+    account's.
+    """
+    return os.path.normpath(str(_platform_default_hermes_home({}, _account_home)))
+
+
+def _inside_path(path: Path, directory: str) -> bool:
+    """Whether *path* is *directory* or sits inside it, compared as text.
+
+    Textual on purpose: resolving either side would be the very I/O this exists to avoid,
+    and both sides arrive normalised (every caller resolves its root before asking).
+    """
+    candidate = os.path.normpath(str(path))
+    return candidate == directory or candidate.startswith(directory + os.sep)
+
+
 def _payload_manifest(root: Path) -> tuple[dict, Path] | None:
     """The manifest of the sealed payload whose tree is the resolved *root*, with the
     payload directory its entries resolve from, or ``None``.
@@ -207,8 +237,23 @@ def _payload_manifest(root: Path) -> tuple[dict, Path] | None:
     Every install asks, so a ``manifest.json`` that some other tool left beside a
     checkout, or one with a mistyped field, must read as "not a payload", never as an
     error. Readers then take each field with ``.get`` and treat an absent one as unset.
+
+    A tree inside the Hermes home is never a sealed payload: the home is install state and
+    a payload is a self-contained tree outside it, so both candidates are skipped without
+    asking. Asking is not free. A harness that watches this process's filesystem access
+    cannot tell a stat from a read and refuses both, so on a machine whose checkout lives at
+    ``~/.hermes/hermes-agent`` an ordinary "not a payload" was answered with a failure: 22
+    cron tests died importing ``run_agent``, which activates dependencies, and the reader
+    cannot check-and-skip its way out because the check is refused too. Where a candidate
+    *is* asked about, existence is checked before the read for the same reason: a reader
+    that opens a path it has not checked turns an absence into an error for its watchers.
     """
+    home = _hermes_home_as_text()
     for path in (root.parent / "manifest.json", root / "manifest.json"):
+        if _inside_path(path, home):
+            continue
+        if not path.is_file():
+            continue
         try:
             manifest = json.loads(path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
